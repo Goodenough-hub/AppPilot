@@ -91,6 +91,23 @@ type AuditLog struct {
 	CreatedAt time.Time `json:"createdAt"`
 }
 
+// CliToken 是 CLI 个人令牌（PAT）的列表视图。库里只存哈希，明文不在此结构中。
+// ID 以十进制字符串输出，与 encodeID 一致。
+type CliToken struct {
+	ID         int64      `json:"id,string"`
+	UserID     int64      `json:"-"`
+	Name       string     `json:"name"`
+	TokenHint  string     `json:"tokenHint"`
+	LastUsedAt *time.Time `json:"lastUsedAt"`
+	LastUsedIP *string    `json:"lastUsedIp"`
+	CreatedAt  time.Time  `json:"createdAt"`
+}
+
+// CreateCliTokenRequest 新建令牌：name 为设备名，1–64 字符（按 rune 计）。
+type CreateCliTokenRequest struct {
+	Name string `json:"name"`
+}
+
 // Project 是文章的归属分类，一篇文章只属于一个 project（可空）。
 type Project struct {
 	ID        int64     `json:"id"`

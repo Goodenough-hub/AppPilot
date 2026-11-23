@@ -104,7 +104,20 @@ func (h *Handler) Register(rg *gin.RouterGroup) {
 	// 资源上传同样仅 admin
 	assetsAdmin := rg.Group("/assets", blogAuth, h.adminOnlyGuard())
 	assetsAdmin.POST("", h.uploadAsset)
-	assetsAdmin.GET("/:id", h.getAsset)
+
+	// 公开图片读：无需登录（仍受 configGuard 约束）。sha256 不可枚举、内容不变。
+	rg.GET("/media/:sha256", h.getMedia)
+
+	// CLI 个人令牌管理：仅 Studio（JWT/cookie）的 admin；CLI 令牌调用 403。
+	cliTokens := rg.Group("/cli-tokens", blogAuth, h.adminOnlyGuard(), jwtOnly())
+	cliTokens.GET("", h.listCliTokens)
+	cliTokens.POST("", h.createCliToken)
+	cliTokens.DELETE("/:id", h.revokeCliToken)
+
+	// CLI 专用：仅接受 CLI 个人令牌，JWT 调用 400。
+	cli := rg.Group("/cli", blogAuth, cliOnly())
+	cli.GET("/whoami", h.cliWhoami)
+	cli.POST("/logout", h.cliLogout)
 
 	// Tag 列表 + Project 管理：仅 admin
 	studioAdmin := rg.Group("", blogAuth, h.adminOnlyGuard())
@@ -616,35 +629,37 @@ func (h *Handler) uploadAsset(c *gin.Context) {
 	}
 	sum := sha256.Sum256(data)
 	sha := hex.EncodeToString(sum[:])
-	// 扩展名按 mime 推断；浏览器端已转 WebP，这里保留 .webp 或原扩展名
-	ext := ".webp"
-	if strings.Contains(mime, "png") {
-		ext = ".png"
-	} else if strings.Contains(mime, "jpeg") || strings.Contains(mime, "jpg") {
-		ext = ".jpg"
-	}
-	if err := os.MkdirAll(h.assetDir, 0o755); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	staging := filepath.Join(h.assetDir, sha+ext)
-	if err := os.WriteFile(staging, data, 0o644); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
+	uid := blogUserID(c)
 	var draftID *int64
 	if s := c.PostForm("draftId"); s != "" {
 		if id, err := strconv.ParseInt(s, 10, 64); err == nil {
 			// 校验草稿属于当前用户，防止把图片绑定到他人草稿。
-			if _, err := h.repo.GetDraft(blogUserID(c), id); err != nil {
+			if _, err := h.repo.GetDraft(uid, id); err != nil {
 				c.JSON(http.StatusNotFound, gin.H{"error": "draft not found"})
 				return
 			}
 			draftID = &id
 		}
 	}
+	// 同用户同内容去重：直接返回已有记录，不新建行、不重写文件。
+	if existing, err := h.repo.FindUserAssetBySHA(uid, sha); err == nil {
+		c.JSON(http.StatusOK, assetResponse(existing))
+		return
+	} else if !errors.Is(err, ErrAssetNotFound) {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if err := os.MkdirAll(h.assetDir, 0o755); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	staging := filepath.Join(h.assetDir, sha+assetExt(mime))
+	if err := os.WriteFile(staging, data, 0o644); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 	a, err := h.repo.CreateAsset(Asset{
-		UserID:      blogUserID(c),
+		UserID:      uid,
 		DraftID:     draftID,
 		SHA256:      sha,
 		Filename:    file.Filename,
@@ -656,34 +671,86 @@ func (h *Handler) uploadAsset(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusCreated, gin.H{
-		"id":         encodeID(a.ID),
-		"sha256":     a.SHA256,
-		"filename":   a.Filename,
-		"mime":       a.MIME,
-		"size":       a.Size,
-		"previewUrl": "/api/v1/blog/assets/" + encodeID(a.ID),
-		"createdAt":  a.CreatedAt,
-	})
+	c.JSON(http.StatusCreated, assetResponse(a))
 }
 
-func (h *Handler) getAsset(c *gin.Context) {
-	id, ok := parseIDParam(c, "id")
-	if !ok {
+// assetExt 按 sniff 出的 MIME 推断落盘扩展名（uploadAsset 已限定四种类型）。
+func assetExt(mime string) string {
+	switch mime {
+	case "image/png":
+		return ".png"
+	case "image/jpeg":
+		return ".jpg"
+	case "image/gif":
+		return ".gif"
+	default:
+		return ".webp"
+	}
+}
+
+// mediaURL 返回资源的公开地址，正文中直接引用。
+func mediaURL(sha string) string {
+	return "/api/v1/blog/media/" + sha
+}
+
+func assetResponse(a *Asset) gin.H {
+	return gin.H{
+		"id":        encodeID(a.ID),
+		"sha256":    a.SHA256,
+		"filename":  a.Filename,
+		"mime":      a.MIME,
+		"size":      a.Size,
+		"url":       mediaURL(a.SHA256),
+		"createdAt": a.CreatedAt,
+	}
+}
+
+// validMediaSHA 要求 64 位小写十六进制，其余一律 404，避免非法参数打到库。
+func validMediaSHA(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		ch := s[i]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// getMedia 公开读取图片：无需登录。私有文章引用的图片同样公开可读（sha256 不可枚举）。
+// Content-Type 用库里 sniff 过的 MIME；内容按哈希寻址永不变化，长期强缓存。
+func (h *Handler) getMedia(c *gin.Context) {
+	sha := c.Param("sha256")
+	if !validMediaSHA(sha) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "media not found"})
 		return
 	}
-	a, err := h.repo.GetAsset(id)
+	mime, path, err := h.repo.FindMediaBySHA(sha)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "asset not found"})
+		if errors.Is(err, ErrAssetNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "media not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if a.UserID != blogUserID(c) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "asset not found"})
+	f, err := os.Open(path)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "media not found"})
 		return
 	}
-	c.Header("Content-Type", a.MIME)
-	c.Header("Cache-Control", "private, max-age=60")
-	c.File(a.StagingPath)
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.Header("Content-Type", mime)
+	c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	c.Header("X-Content-Type-Options", "nosniff")
+	http.ServeContent(c.Writer, c.Request, "", st.ModTime(), f)
 }
 
 // ==================== Publish / Unpublish ====================

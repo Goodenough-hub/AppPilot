@@ -16,6 +16,9 @@ var (
 	ErrConflict            = errors.New("optimistic lock conflict")
 	ErrProjectNotFound     = errors.New("project not found")
 	ErrTagNotFound         = errors.New("tag not found")
+	ErrCliTokenNotFound    = errors.New("cli token not found")
+	ErrCliTokenNameExists  = errors.New("cli token name already exists")
+	ErrAssetNotFound       = errors.New("asset not found")
 )
 
 // slugRegexp 允许小写字母、数字、连字符与中文（Han），全站唯一。

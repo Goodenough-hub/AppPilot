@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,7 +37,7 @@ func testDSN(t *testing.T) *sql.DB {
 func truncateBlog(t *testing.T, pg *sql.DB) {
 	t.Helper()
 	for _, tbl := range []string{
-		"blog_audit_logs", "blog_draft_versions",
+		"blog_audit_logs", "blog_draft_versions", "blog_cli_tokens",
 		"blog_assets", "blog_drafts", "blog_tags", "blog_projects", "blog_users",
 	} {
 		if _, err := pg.Exec("TRUNCATE TABLE " + tbl + " RESTART IDENTITY CASCADE"); err != nil {
@@ -803,5 +804,89 @@ func TestListPublicPostsFilterByProject(t *testing.T) {
 	p1Posts, _ := repo.ListPublishedPublic(&p1.ID)
 	if len(p1Posts) != 1 || p1Posts[0].Slug != "a" {
 		t.Fatalf("p1 filter = %+v", p1Posts)
+	}
+}
+
+// TestMigrateRewritesAssetURLs 存量正文 /assets/<id> 改写为 /media/<sha256>：
+// /assets/1 与 /assets/12 并存时各自替换正确，不存在的 /assets/123 不受影响；
+// 草稿正文、cover 与历史版本都改写；重复执行无变化。
+func TestMigrateRewritesAssetURLs(t *testing.T) {
+	pg := testDSN(t)
+	defer pg.Close()
+	truncateBlog(t, pg)
+	uid, repo := newBlogUser(t, pg)
+
+	sha1 := strings.Repeat("1", 64)
+	sha12 := strings.Repeat("c", 64)
+	for _, a := range []struct {
+		id  int64
+		sha string
+	}{{1, sha1}, {12, sha12}} {
+		if _, err := pg.Exec(
+			`INSERT INTO blog_assets (id, user_id, sha256, filename, mime, size, staging_path)
+			 VALUES ($1,$2,$3,'x.png','image/png',1,'/tmp/x.png')`, a.id, uid, a.sha,
+		); err != nil {
+			t.Fatalf("insert asset %d: %v", a.id, err)
+		}
+	}
+	md := "![a](/api/v1/blog/assets/1) ![b](/api/v1/blog/assets/12)\n" +
+		`<img src="/api/v1/blog/assets/1" alt="c"> ![d](/api/v1/blog/assets/123)`
+	oldCover := "/api/v1/blog/assets/12"
+	d, err := repo.CreateDraft(uid, Draft{Slug: "mig", Title: "T", Markdown: md, Cover: &oldCover})
+	if err != nil {
+		t.Fatalf("create draft: %v", err)
+	}
+	want := "![a](/api/v1/blog/media/" + sha1 + ") ![b](/api/v1/blog/media/" + sha12 + ")\n" +
+		`<img src="/api/v1/blog/media/` + sha1 + `" alt="c"> ![d](/api/v1/blog/assets/123)`
+	wantCover := "/api/v1/blog/media/" + sha12
+
+	check := func(round string) {
+		t.Helper()
+		var got, gotCover string
+		if err := pg.QueryRow(`SELECT markdown, cover FROM blog_drafts WHERE id = $1`, d.ID).Scan(&got, &gotCover); err != nil {
+			t.Fatalf("%s read draft: %v", round, err)
+		}
+		if got != want || gotCover != wantCover {
+			t.Fatalf("%s draft markdown =\n%s\ncover = %s\nwant\n%s\ncover = %s", round, got, gotCover, want, wantCover)
+		}
+		if err := pg.QueryRow(`SELECT markdown, cover FROM blog_draft_versions WHERE draft_id = $1 AND version = 1`, d.ID).Scan(&got, &gotCover); err != nil {
+			t.Fatalf("%s read version: %v", round, err)
+		}
+		if got != want || gotCover != wantCover {
+			t.Fatalf("%s version markdown =\n%s\ncover = %s\nwant\n%s\ncover = %s", round, got, gotCover, want, wantCover)
+		}
+	}
+	if err := db.MigrateBlog(pg); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	check("first")
+	if err := db.MigrateBlog(pg); err != nil {
+		t.Fatalf("migrate again: %v", err)
+	}
+	check("second")
+}
+
+// TestCliTokenNameUniqueWhileActive 同账号未吊销同名冲突；吊销后可重建同名（部分唯一索引）。
+func TestCliTokenNameUniqueWhileActive(t *testing.T) {
+	pg := testDSN(t)
+	defer pg.Close()
+	truncateBlog(t, pg)
+	uid, repo := newBlogUser(t, pg)
+
+	tk, err := repo.CreateCliToken(uid, "mac", strings.Repeat("a", 64), "fbt_aaaaaaaa")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := repo.CreateCliToken(uid, "mac", strings.Repeat("b", 64), "fbt_bbbbbbbb"); !errors.Is(err, ErrCliTokenNameExists) {
+		t.Fatalf("duplicate active name err = %v, want ErrCliTokenNameExists", err)
+	}
+	if _, err := repo.RevokeCliToken(uid, tk.ID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if _, err := repo.RevokeCliToken(uid, tk.ID); !errors.Is(err, ErrCliTokenNotFound) {
+		t.Fatalf("revoke twice err = %v, want ErrCliTokenNotFound", err)
+	}
+	if _, err := repo.CreateCliToken(uid, "mac", strings.Repeat("c", 64), "fbt_cccccccc"); err != nil {
+		t.Fatalf("recreate after revoke: %v", err)
 	}
 }

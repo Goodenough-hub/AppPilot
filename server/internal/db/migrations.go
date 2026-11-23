@@ -379,7 +379,7 @@ CREATE TABLE IF NOT EXISTS blog_draft_versions (
 );
 CREATE INDEX IF NOT EXISTS idx_blog_draft_versions_draft ON blog_draft_versions(draft_id, version DESC);
 
--- 草稿图片：暂存路径（受保护）+ 发布路径（公开 /blog/media/...）。
+-- 草稿图片：落盘于 staging_path，经公开 GET /api/v1/blog/media/<sha256> 读取。
 CREATE TABLE IF NOT EXISTS blog_assets (
     id             BIGSERIAL PRIMARY KEY,
     user_id        BIGINT NOT NULL REFERENCES blog_users(id) ON DELETE RESTRICT,
@@ -424,6 +424,22 @@ CREATE TABLE IF NOT EXISTS blog_tags (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_blog_tags_user_name ON blog_tags(user_id, name);
 CREATE INDEX IF NOT EXISTS idx_blog_tags_user_name ON blog_tags(user_id, name);
+
+-- CLI 个人令牌（PAT）：库里只存 sha256(token)，明文仅创建时返回一次。
+-- 同一账号未吊销的令牌设备名唯一；吊销后可重建同名。
+CREATE TABLE IF NOT EXISTS blog_cli_tokens (
+    id           BIGSERIAL PRIMARY KEY,
+    user_id      BIGINT NOT NULL REFERENCES blog_users(id) ON DELETE CASCADE,
+    name         VARCHAR(64) NOT NULL,
+    token_hash   CHAR(64) NOT NULL UNIQUE,
+    token_hint   VARCHAR(16) NOT NULL,
+    last_used_at TIMESTAMPTZ,
+    last_used_ip VARCHAR(64),
+    revoked_at   TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_blog_cli_tokens_user_name_active
+    ON blog_cli_tokens(user_id, name) WHERE revoked_at IS NULL;
 `
 
 // MigrateBlog 创建 FluxBlog 独立表族。幂等，由 db.Migrate 调用。
@@ -463,6 +479,26 @@ func MigrateBlog(db *sql.DB) error {
 		 FROM blog_drafts d, unnest(d.tags) AS t(tag)
 		 WHERE trim(t.tag) <> ''
 		 ON CONFLICT (user_id, name) DO NOTHING`,
+		// 存量正文图片地址改写：/api/v1/blog/assets/<id> → /api/v1/blog/media/<sha256>。
+		// (?![0-9]) 防止 /assets/1 误伤 /assets/12；改写后不再匹配，重复执行无变化。
+		`DO $$
+		DECLARE a RECORD;
+		BEGIN
+		  FOR a IN SELECT id, sha256 FROM blog_assets LOOP
+		    UPDATE blog_drafts
+		       SET markdown = regexp_replace(markdown, '/api/v1/blog/assets/' || a.id || '(?![0-9])', '/api/v1/blog/media/' || a.sha256, 'g')
+		     WHERE markdown LIKE '%/api/v1/blog/assets/' || a.id || '%';
+		    UPDATE blog_draft_versions
+		       SET markdown = regexp_replace(markdown, '/api/v1/blog/assets/' || a.id || '(?![0-9])', '/api/v1/blog/media/' || a.sha256, 'g')
+		     WHERE markdown LIKE '%/api/v1/blog/assets/' || a.id || '%';
+		    UPDATE blog_drafts
+		       SET cover = regexp_replace(cover, '/api/v1/blog/assets/' || a.id || '(?![0-9])', '/api/v1/blog/media/' || a.sha256, 'g')
+		     WHERE cover LIKE '%/api/v1/blog/assets/' || a.id || '%';
+		    UPDATE blog_draft_versions
+		       SET cover = regexp_replace(cover, '/api/v1/blog/assets/' || a.id || '(?![0-9])', '/api/v1/blog/media/' || a.sha256, 'g')
+		     WHERE cover LIKE '%/api/v1/blog/assets/' || a.id || '%';
+		  END LOOP;
+		END $$`,
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(s); err != nil {

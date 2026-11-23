@@ -1303,17 +1303,151 @@ func (r *Repository) CreateAsset(a Asset) (*Asset, error) {
 	return out, nil
 }
 
-func (r *Repository) GetAsset(id int64) (*Asset, error) {
+// FindUserAssetBySHA 按 (user_id, sha256) 查已有资源，供上传去重。
+func (r *Repository) FindUserAssetBySHA(userID int64, sha string) (*Asset, error) {
 	a, err := scanAsset(func(dst ...any) error {
-		return r.db.QueryRow(`SELECT `+assetCols+` FROM blog_assets WHERE id = $1`, id).Scan(dst...)
+		return r.db.QueryRow(
+			`SELECT `+assetCols+` FROM blog_assets WHERE user_id = $1 AND sha256 = $2 ORDER BY id LIMIT 1`,
+			userID, sha,
+		).Scan(dst...)
 	})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrDraftNotFound
+			return nil, ErrAssetNotFound
 		}
 		return nil, err
 	}
 	return a, nil
+}
+
+// FindMediaBySHA 供公开 /media/:sha256 读取：只取 MIME 与落盘路径（走 idx_blog_assets_sha）。
+func (r *Repository) FindMediaBySHA(sha string) (mime, path string, err error) {
+	err = r.db.QueryRow(
+		`SELECT mime, staging_path FROM blog_assets WHERE sha256 = $1 LIMIT 1`, sha,
+	).Scan(&mime, &path)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrAssetNotFound
+	}
+	return mime, path, err
+}
+
+// ==================== CLI Token ====================
+
+const cliTokenCols = "id, user_id, name, token_hint, last_used_at, last_used_ip, created_at"
+
+func scanCliToken(sc func(...any) error) (*CliToken, error) {
+	t := &CliToken{}
+	if err := sc(&t.ID, &t.UserID, &t.Name, &t.TokenHint, &t.LastUsedAt, &t.LastUsedIP, &t.CreatedAt); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// CreateCliToken 写入令牌哈希与展示用 hint。同账号未吊销同名 → ErrCliTokenNameExists。
+func (r *Repository) CreateCliToken(userID int64, name, tokenHash, tokenHint string) (*CliToken, error) {
+	t, err := scanCliToken(func(dst ...any) error {
+		return r.db.QueryRow(
+			`INSERT INTO blog_cli_tokens (user_id, name, token_hash, token_hint)
+			 VALUES ($1,$2,$3,$4)
+			 RETURNING `+cliTokenCols,
+			userID, name, tokenHash, tokenHint,
+		).Scan(dst...)
+	})
+	if err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
+			return nil, ErrCliTokenNameExists
+		}
+		return nil, err
+	}
+	return t, nil
+}
+
+// ListCliTokens 列出本人未吊销的令牌，新建的在前。
+func (r *Repository) ListCliTokens(userID int64) ([]CliToken, error) {
+	rows, err := r.db.Query(
+		`SELECT `+cliTokenCols+` FROM blog_cli_tokens
+		 WHERE user_id = $1 AND revoked_at IS NULL
+		 ORDER BY created_at DESC, id DESC`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CliToken{}
+	for rows.Next() {
+		t, err := scanCliToken(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+// FindActiveCliTokenByHash 按哈希查未吊销令牌，供鉴权中间件使用。
+func (r *Repository) FindActiveCliTokenByHash(tokenHash string) (*CliToken, error) {
+	t, err := scanCliToken(func(dst ...any) error {
+		return r.db.QueryRow(
+			`SELECT `+cliTokenCols+` FROM blog_cli_tokens WHERE token_hash = $1 AND revoked_at IS NULL`,
+			tokenHash,
+		).Scan(dst...)
+	})
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrCliTokenNotFound
+		}
+		return nil, err
+	}
+	return t, nil
+}
+
+// GetActiveCliToken 按 id 查本人未吊销令牌（whoami 取设备名）。
+func (r *Repository) GetActiveCliToken(userID, id int64) (*CliToken, error) {
+	t, err := scanCliToken(func(dst ...any) error {
+		return r.db.QueryRow(
+			`SELECT `+cliTokenCols+` FROM blog_cli_tokens WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL`,
+			id, userID,
+		).Scan(dst...)
+	})
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrCliTokenNotFound
+		}
+		return nil, err
+	}
+	return t, nil
+}
+
+// RevokeCliToken 吊销本人未吊销的令牌，返回被吊销的令牌（审计取设备名）。
+// 不存在、非本人或已吊销 → ErrCliTokenNotFound。
+func (r *Repository) RevokeCliToken(userID, id int64) (*CliToken, error) {
+	t, err := scanCliToken(func(dst ...any) error {
+		return r.db.QueryRow(
+			`UPDATE blog_cli_tokens SET revoked_at = NOW()
+			 WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+			 RETURNING `+cliTokenCols,
+			id, userID,
+		).Scan(dst...)
+	})
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrCliTokenNotFound
+		}
+		return nil, err
+	}
+	return t, nil
+}
+
+// TouchCliToken 节流更新使用记录：一分钟内多次请求只写一次。
+func (r *Repository) TouchCliToken(id int64, ip string) error {
+	_, err := r.db.Exec(
+		`UPDATE blog_cli_tokens SET last_used_at = NOW(), last_used_ip = $2
+		 WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL '1 minute')`,
+		id, ip,
+	)
+	return err
 }
 
 // ==================== Project ====================
