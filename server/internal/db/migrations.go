@@ -355,6 +355,8 @@ CREATE TABLE IF NOT EXISTS blog_drafts (
     markdown            TEXT NOT NULL DEFAULT '',
     status              VARCHAR(16) NOT NULL DEFAULT 'draft',
     visibility          VARCHAR(16) NOT NULL DEFAULT 'private',
+    kind                VARCHAR(16) NOT NULL DEFAULT 'post',
+    report_date         DATE,
     version             BIGINT NOT NULL DEFAULT 1,
     published_commit_sha VARCHAR(64),
     published_version   BIGINT,
@@ -473,6 +475,11 @@ func MigrateBlog(db *sql.DB) error {
 		// 定时发布：scheduled_publish_at 非 nil 表示未来发布时间，到点由 scheduler 提升为 published。
 		`ALTER TABLE blog_drafts ADD COLUMN IF NOT EXISTS scheduled_publish_at TIMESTAMPTZ`,
 		`CREATE INDEX IF NOT EXISTS idx_blog_drafts_scheduled ON blog_drafts(scheduled_publish_at) WHERE scheduled_publish_at IS NOT NULL`,
+		// 日报/周报扩展：共用 blog_drafts，通过 kind（post|daily|weekly）+ report_date 隔离。
+		`ALTER TABLE blog_drafts ADD COLUMN IF NOT EXISTS kind VARCHAR(16) NOT NULL DEFAULT 'post'`,
+		`ALTER TABLE blog_drafts ADD COLUMN IF NOT EXISTS report_date DATE`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS uq_blog_drafts_user_kind_report_date ON blog_drafts(user_id, kind, report_date) WHERE kind IN ('daily', 'weekly') AND report_date IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_blog_drafts_kind_date ON blog_drafts(kind, report_date DESC) WHERE kind <> 'post'`,
 		// 独立标签表回填：将存量草稿中的去重标签同步至 blog_tags。
 		`INSERT INTO blog_tags (user_id, name)
 		 SELECT DISTINCT d.user_id, trim(t.tag)

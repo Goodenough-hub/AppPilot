@@ -2,9 +2,12 @@ package blog
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -192,5 +195,66 @@ func TestParseTokenForRefreshWindowExpired(t *testing.T) {
 	s, _ := tok.SignedString([]byte(testSecret))
 	if _, err := ParseTokenForRefresh(s, testSecret); err == nil {
 		t.Fatal("token older than refresh window should be rejected")
+	}
+}
+
+// ==================== 日报 / 周报日期与权限 ====================
+
+func TestNormalizeReportDateAndWeekBounds(t *testing.T) {
+	if d, err := NormalizeReportDate(KindPost, nil); err != nil || d != nil {
+		t.Fatalf("post nil reportDate = (%v, %v), want (nil, nil)", d, err)
+	}
+	if _, err := NormalizeReportDate(KindPost, strPtr("2026-12-07")); err == nil {
+		t.Fatal("post with non-empty reportDate should fail")
+	}
+	if _, err := NormalizeReportDate(KindDaily, nil); err == nil {
+		t.Fatal("daily without reportDate should fail")
+	}
+	gotDaily, err := NormalizeReportDate(KindDaily, strPtr("2026-12-09"))
+	if err != nil || gotDaily == nil || *gotDaily != "2026-12-09" {
+		t.Fatalf("daily normalize = (%v, %v), want 2026-12-09", gotDaily, err)
+	}
+	// 2026-12-09 是周三，周报应规范化到周一 2026-12-07
+	gotWeekly, err := NormalizeReportDate(KindWeekly, strPtr("2026-12-09"))
+	if err != nil || gotWeekly == nil || *gotWeekly != "2026-12-07" {
+		t.Fatalf("weekly from Wed = (%v, %v), want 2026-12-07", gotWeekly, err)
+	}
+	// ISO 周 2026-W50 周一也是 2026-12-07，周日 2026-12-13
+	ws, we, err := WeekBounds("2026-W50")
+	if err != nil || ws != "2026-12-07" || we != "2026-12-13" {
+		t.Fatalf("WeekBounds(2026-W50) = (%s, %s, %v), want (2026-12-07, 2026-12-13, nil)", ws, we, err)
+	}
+	if _, _, err := WeekBounds("2026-W99"); err == nil {
+		t.Fatal("invalid ISO week should fail")
+	}
+}
+
+func TestAdminOnlyGuardBlocksNormalBlogUsers(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := NewHandler(nil, testSecret, "", fakeAdminVerifier{"boss": true})
+
+	run := func(username string) int {
+		w := httptest.NewRecorder()
+		r := gin.New()
+		r.GET("/reports", func(c *gin.Context) {
+			if username != "" {
+				c.Set("blogUsername", username)
+			}
+			c.Next()
+		}, h.adminOnlyGuard(), func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/reports", nil))
+		return w.Code
+	}
+
+	if code := run(""); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", code)
+	}
+	if code := run("regular-reader"); code != http.StatusForbidden {
+		t.Fatalf("regular user status = %d, want 403", code)
+	}
+	if code := run("boss"); code != http.StatusOK {
+		t.Fatalf("admin user status = %d, want 200", code)
 	}
 }

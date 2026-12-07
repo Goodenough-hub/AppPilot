@@ -890,3 +890,114 @@ func TestCliTokenNameUniqueWhileActive(t *testing.T) {
 		t.Fatalf("recreate after revoke: %v", err)
 	}
 }
+
+// TestReportsIsolationAndWeekAggregation 验证日报/周报与博客文章隔离、强制私有、以及周聚合查询。
+func TestReportsIsolationAndWeekAggregation(t *testing.T) {
+	pg := testDSN(t)
+	defer pg.Close()
+	truncateBlog(t, pg)
+	uid, repo := newBlogUser(t, pg)
+
+	// 1. 日报/周报禁止设为 public
+	if _, err := repo.CreateDraft(uid, Draft{
+		Slug:       "daily-2026-12-07",
+		Title:      "2026-12-07 日报",
+		Markdown:   "周一工作",
+		Kind:       KindDaily,
+		ReportDate: strPtr("2026-12-07"),
+		Visibility: VisibilityPublic,
+	}); !errors.Is(err, ErrReportVisibility) {
+		t.Fatalf("public daily err = %v, want ErrReportVisibility", err)
+	}
+
+	// 2. 创建一篇博客文章、两篇同周日报、一篇周报（传周三日期自动归一化到周一 2026-12-07）
+	post, err := repo.CreateDraft(uid, Draft{
+		Slug:       "normal-post",
+		Title:      "Normal Post",
+		Markdown:   "searchable body",
+		Visibility: VisibilityPublic,
+	})
+	if err != nil {
+		t.Fatalf("create post: %v", err)
+	}
+	d1, err := repo.CreateDraft(uid, Draft{
+		Slug:       "daily-2026-12-07",
+		Title:      "2026-12-07 日报",
+		Markdown:   "searchable daily 1",
+		Kind:       KindDaily,
+		ReportDate: strPtr("2026-12-07"),
+	})
+	if err != nil {
+		t.Fatalf("create d1: %v", err)
+	}
+	d2, err := repo.CreateDraft(uid, Draft{
+		Slug:       "daily-2026-12-09",
+		Title:      "2026-12-09 日报",
+		Markdown:   "daily 2",
+		Kind:       KindDaily,
+		ReportDate: strPtr("2026-12-09"),
+	})
+	if err != nil {
+		t.Fatalf("create d2: %v", err)
+	}
+	w1, err := repo.CreateDraft(uid, Draft{
+		Slug:       "weekly-2026-w50",
+		Title:      "2026年第50周周报",
+		Markdown:   "weekly summary",
+		Kind:       KindWeekly,
+		ReportDate: strPtr("2026-12-09"),
+	})
+	if err != nil {
+		t.Fatalf("create w1: %v", err)
+	}
+	if w1.ReportDate == nil || *w1.ReportDate != "2026-12-07" {
+		t.Fatalf("weekly reportDate = %v, want 2026-12-07", w1.ReportDate)
+	}
+
+	// 同日期重复日报触发冲突
+	if _, err := repo.CreateDraft(uid, Draft{
+		Slug:       "daily-2026-12-07-dup",
+		Title:      "Dup",
+		Kind:       KindDaily,
+		ReportDate: strPtr("2026-12-07"),
+	}); !errors.Is(err, ErrReportDateConflict) {
+		t.Fatalf("dup date err = %v, want ErrReportDateConflict", err)
+	}
+
+	// 发布全部文档
+	for _, id := range []int64{post.ID, d1.ID, d2.ID, w1.ID} {
+		if _, err := repo.PublishDraft(id, PublishRequest{}); err != nil {
+			t.Fatalf("publish %d: %v", id, err)
+		}
+	}
+
+	// 3. 博客公开、私有、admin-preview、搜索接口绝不能返回日报/周报
+	pubList, err := repo.ListPublishedPublic(nil)
+	if err != nil || len(pubList) != 1 || pubList[0].Slug != "normal-post" {
+		t.Fatalf("ListPublishedPublic = %+v, want only normal-post", pubList)
+	}
+	allPosts, err := repo.ListAllPublished()
+	if err != nil || len(allPosts) != 1 || allPosts[0].Slug != "normal-post" {
+		t.Fatalf("ListAllPublished = %+v, want only normal-post", allPosts)
+	}
+	privPosts, err := repo.ListPublishedPrivate(uid)
+	if err != nil || len(privPosts) != 0 {
+		t.Fatalf("ListPublishedPrivate = %+v, want empty (reports excluded)", privPosts)
+	}
+	searchRes, total, err := repo.SearchPublic("searchable", nil, 10, 0)
+	if err != nil || total != 1 || len(searchRes) != 1 || searchRes[0].Slug != "normal-post" {
+		t.Fatalf("SearchPublic = (%+v, %d, %v), want only normal-post", searchRes, total, err)
+	}
+
+	// 4. GetReportWeek 聚合周报 + 本周日报
+	wk, err := repo.GetReportWeek("2026-12-07", "2026-12-13", false)
+	if err != nil {
+		t.Fatalf("GetReportWeek: %v", err)
+	}
+	if wk.Weekly == nil || wk.Weekly.Slug != "weekly-2026-w50" {
+		t.Fatalf("wk.Weekly = %+v, want weekly-2026-w50", wk.Weekly)
+	}
+	if len(wk.Dailies) != 2 || wk.Dailies[0].Slug != "daily-2026-12-07" || wk.Dailies[1].Slug != "daily-2026-12-09" {
+		t.Fatalf("wk.Dailies = %+v, want 2 dailies in ascending order", wk.Dailies)
+	}
+}

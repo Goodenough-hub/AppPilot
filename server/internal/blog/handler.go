@@ -85,6 +85,12 @@ func (h *Handler) Register(rg *gin.RouterGroup) {
 	preview.GET("/posts/:slug", h.getAdminPreviewPost)
 	preview.GET("/projects", h.listAllProjectsForAdmin)
 
+	// 日报/周报专用读端点：仅 admin 可访问（普通 blog 用户 403）。
+	reports := rg.Group("/reports", blogAuth, h.adminOnlyGuard())
+	reports.GET("", h.listReports)
+	reports.GET("/week/:week", h.getReportWeek)
+	reports.GET("/:slug", h.getReportBySlug)
+
 	// Studio 写作 API：仅 admin 可访问。普通 blog 用户调任意 /drafts* 端点均 403，
 	// 因为第一版 FluxBlog Studio 是 admin 专区，普通用户只读公开博客前台。
 	studio := rg.Group("/drafts", blogAuth, h.adminOnlyGuard())
@@ -393,12 +399,17 @@ func (h *Handler) getMyPrivatePost(c *gin.Context) {
 func (h *Handler) listDrafts(c *gin.Context) {
 	// admin 用户返回所有草稿（含其他用户的），普通用户只返回自己的。
 	// 复用 adminOnlyGuard 的判断逻辑：通过 adminVerifier 校验 username 对应 users 表 admin 角色。
+	kind := c.Query("kind")
+	if kind != "" && kind != "report" && !ValidKind(kind) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid kind"})
+		return
+	}
 	var drafts []Draft
 	var err error
 	if h.isAdminUser(c) {
-		drafts, err = h.repo.ListAllDrafts()
+		drafts, err = h.repo.ListAllDraftsByKind(kind)
 	} else {
-		drafts, err = h.repo.ListDrafts(blogUserID(c))
+		drafts, err = h.repo.ListDraftsByKind(blogUserID(c), kind)
 	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -438,6 +449,31 @@ func (h *Handler) createDraft(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "slug 只允许小写字母、数字和连字符"})
 		return
 	}
+	kind := KindPost
+	if req.Kind != nil && *req.Kind != "" {
+		kind = *req.Kind
+	}
+	if !ValidKind(kind) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid kind"})
+		return
+	}
+	normDate, err := NormalizeReportDate(kind, req.ReportDate)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	vis := VisibilityPrivate
+	if req.Visibility != nil && *req.Visibility != "" {
+		if *req.Visibility != VisibilityPublic && *req.Visibility != VisibilityPrivate {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid visibility"})
+			return
+		}
+		vis = *req.Visibility
+	}
+	if kind != KindPost && vis == VisibilityPublic {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "日报和周报仅管理员可见，不能设为公开"})
+		return
+	}
 	d, err := h.repo.CreateDraft(blogUserID(c), Draft{
 		Slug:        req.Slug,
 		Title:       req.Title,
@@ -445,13 +481,22 @@ func (h *Handler) createDraft(c *gin.Context) {
 		Tags:        req.Tags,
 		Cover:       req.Cover,
 		Markdown:    req.Markdown,
+		Visibility:  vis,
+		Kind:        kind,
+		ReportDate:  normDate,
+		ProjectID:   req.ProjectID,
 	})
 	if err != nil {
-		if errors.Is(err, ErrConflict) {
+		switch {
+		case errors.Is(err, ErrConflict):
 			c.JSON(http.StatusConflict, gin.H{"error": "slug 已存在"})
-			return
+		case errors.Is(err, ErrReportDateConflict):
+			c.JSON(http.StatusConflict, gin.H{"error": "该日期或该周的报告已存在"})
+		case errors.Is(err, ErrReportVisibility):
+			c.JSON(http.StatusBadRequest, gin.H{"error": "日报和周报仅管理员可见，不能设为公开"})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusCreated, d)
@@ -494,7 +539,15 @@ func (h *Handler) updateDraft(c *gin.Context) {
 				"error":         "version conflict",
 				"serverVersion": serverVersion,
 			})
+		case errors.Is(err, ErrReportDateConflict):
+			c.JSON(http.StatusConflict, gin.H{"error": "该日期或该周的报告已存在"})
+		case errors.Is(err, ErrReportVisibility):
+			c.JSON(http.StatusBadRequest, gin.H{"error": "日报和周报仅管理员可见，不能设为公开"})
 		default:
+			if strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "reportDate") || strings.Contains(err.Error(), "格式") {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		}
 		return
@@ -781,6 +834,16 @@ func (h *Handler) publish(c *gin.Context) {
 	if err := validatePublishTimes(req, time.Now()); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+	// 日报/周报强制私有且不归属博客 project。
+	if d.Kind != KindPost {
+		if req.Visibility != nil && *req.Visibility == VisibilityPublic {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "日报和周报仅管理员可见，不能设为公开"})
+			return
+		}
+		v := VisibilityPrivate
+		req.Visibility = &v
+		req.ProjectID = nil
 	}
 	// 缺省 visibility 保持原值
 	if req.Visibility == nil {
@@ -1243,4 +1306,66 @@ func (h *Handler) listAllProjectsForAdmin(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, projects)
+}
+
+// ==================== 日报 / 周报 ====================
+
+func (h *Handler) listReports(c *gin.Context) {
+	kind := c.Query("kind")
+	if kind != "" && kind != "all" && kind != KindDaily && kind != KindWeekly {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid kind"})
+		return
+	}
+	from := c.Query("from")
+	to := c.Query("to")
+	for _, dt := range []string{from, to} {
+		if dt != "" {
+			if _, err := time.Parse("2006-01-02", dt); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "from/to 格式须为 YYYY-MM-DD"})
+				return
+			}
+		}
+	}
+	includeDrafts := c.Query("includeDrafts") == "true" || c.Query("includeDrafts") == "1"
+	items, err := h.repo.ListReports(kind, from, to, includeDrafts)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, items)
+}
+
+func (h *Handler) getReportWeek(c *gin.Context) {
+	weekParam := c.Param("week")
+	weekStart, weekEnd, err := WeekBounds(weekParam)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	includeDrafts := c.Query("includeDrafts") == "true" || c.Query("includeDrafts") == "1"
+	resp, err := h.repo.GetReportWeek(weekStart, weekEnd, includeDrafts)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+func (h *Handler) getReportBySlug(c *gin.Context) {
+	slug := c.Param("slug")
+	if !ValidSlug(slug) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "report not found"})
+		return
+	}
+	includeDraft := c.Query("includeDrafts") == "true" || c.Query("includeDrafts") == "1"
+	d, err := h.repo.GetReportBySlug(slug, includeDraft)
+	if err != nil {
+		if errors.Is(err, ErrDraftNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "report not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, d)
 }

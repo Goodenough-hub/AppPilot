@@ -204,18 +204,21 @@ func (r *Repository) VerifyPassword(u *BlogUser, password string) error {
 
 // ==================== Draft ====================
 
-const draftCols = "d.id, d.user_id, d.slug, d.title, d.description, d.tags, d.cover, d.markdown, d.status, d.visibility, d.version, d.published_commit_sha, d.published_version, d.published_at, d.scheduled_publish_at, d.created_at, d.updated_at, d.project_id, p.name AS project_name"
+const draftCols = "d.id, d.user_id, d.slug, d.title, d.description, d.tags, d.cover, d.markdown, d.status, d.visibility, d.kind, to_char(d.report_date, 'YYYY-MM-DD') AS report_date, d.version, d.published_commit_sha, d.published_version, d.published_at, d.scheduled_publish_at, d.created_at, d.updated_at, d.project_id, p.name AS project_name"
 
 // draftRetCols 是 blog_drafts 表本身的列（无前缀/无 JOIN），用于 INSERT/UPDATE RETURNING
 // 后在应用层补 project_id 再去查 project_name。
-const draftRetCols = "id, user_id, slug, title, description, tags, cover, markdown, status, visibility, version, published_commit_sha, published_version, published_at, scheduled_publish_at, created_at, updated_at, project_id"
+const draftRetCols = "id, user_id, slug, title, description, tags, cover, markdown, status, visibility, kind, to_char(report_date, 'YYYY-MM-DD'), version, published_commit_sha, published_version, published_at, scheduled_publish_at, created_at, updated_at, project_id"
 
 func scanDraft(sc func(...any) error) (*Draft, error) {
 	d := &Draft{}
 	err := sc(&d.ID, &d.UserID, &d.Slug, &d.Title, &d.Description, pq.Array(&d.Tags),
-		&d.Cover, &d.Markdown, &d.Status, &d.Visibility, &d.Version, &d.PublishedCommitSha, &d.PublishedVersion, &d.PublishedAt, &d.ScheduledPublishAt, &d.CreatedAt, &d.UpdatedAt, &d.ProjectID, &d.ProjectName)
+		&d.Cover, &d.Markdown, &d.Status, &d.Visibility, &d.Kind, &d.ReportDate, &d.Version, &d.PublishedCommitSha, &d.PublishedVersion, &d.PublishedAt, &d.ScheduledPublishAt, &d.CreatedAt, &d.UpdatedAt, &d.ProjectID, &d.ProjectName)
 	if err != nil {
 		return nil, err
+	}
+	if d.Tags == nil {
+		d.Tags = []string{}
 	}
 	// 派生：已发布但本地版本超过已发布版本 → 有未发布修改。
 	if d.Status == StatusPublished && (d.PublishedVersion == nil || d.Version > *d.PublishedVersion) {
@@ -228,9 +231,12 @@ func scanDraft(sc func(...any) error) (*Draft, error) {
 func (r *Repository) scanDraftRet(sc func(...any) error) (*Draft, error) {
 	d := &Draft{}
 	err := sc(&d.ID, &d.UserID, &d.Slug, &d.Title, &d.Description, pq.Array(&d.Tags),
-		&d.Cover, &d.Markdown, &d.Status, &d.Visibility, &d.Version, &d.PublishedCommitSha, &d.PublishedVersion, &d.PublishedAt, &d.ScheduledPublishAt, &d.CreatedAt, &d.UpdatedAt, &d.ProjectID)
+		&d.Cover, &d.Markdown, &d.Status, &d.Visibility, &d.Kind, &d.ReportDate, &d.Version, &d.PublishedCommitSha, &d.PublishedVersion, &d.PublishedAt, &d.ScheduledPublishAt, &d.CreatedAt, &d.UpdatedAt, &d.ProjectID)
 	if err != nil {
 		return nil, err
+	}
+	if d.Tags == nil {
+		d.Tags = []string{}
 	}
 	if d.Status == StatusPublished && (d.PublishedVersion == nil || d.Version > *d.PublishedVersion) {
 		d.HasUnpublishedChanges = true
@@ -243,9 +249,14 @@ func (r *Repository) scanDraftRet(sc func(...any) error) (*Draft, error) {
 }
 
 func (r *Repository) ListDrafts(userID int64) ([]Draft, error) {
+	return r.ListDraftsByKind(userID, "")
+}
+
+func (r *Repository) ListDraftsByKind(userID int64, kind string) ([]Draft, error) {
+	where, args := kindWhereClause("d.user_id = $1", []any{userID}, kind)
 	rows, err := r.db.Query(
-		`SELECT `+draftCols+` FROM blog_drafts d LEFT JOIN blog_projects p ON p.id = d.project_id WHERE d.user_id = $1 ORDER BY d.updated_at DESC`,
-		userID,
+		`SELECT `+draftCols+` FROM blog_drafts d LEFT JOIN blog_projects p ON p.id = d.project_id WHERE `+where+` ORDER BY COALESCE(d.report_date, d.updated_at::date) DESC, d.updated_at DESC`,
+		args...,
 	)
 	if err != nil {
 		return nil, err
@@ -265,8 +276,14 @@ func (r *Repository) ListDrafts(userID int64) ([]Draft, error) {
 // ListAllDrafts 返回所有用户的草稿（含已发布），供 admin 在 Studio 列表查看。
 // 不带 user_id 过滤；调用方需保证当前用户是 admin。
 func (r *Repository) ListAllDrafts() ([]Draft, error) {
+	return r.ListAllDraftsByKind("")
+}
+
+func (r *Repository) ListAllDraftsByKind(kind string) ([]Draft, error) {
+	where, args := kindWhereClause("1=1", nil, kind)
 	rows, err := r.db.Query(
-		`SELECT ` + draftCols + ` FROM blog_drafts d LEFT JOIN blog_projects p ON p.id = d.project_id ORDER BY d.updated_at DESC`,
+		`SELECT `+draftCols+` FROM blog_drafts d LEFT JOIN blog_projects p ON p.id = d.project_id WHERE `+where+` ORDER BY COALESCE(d.report_date, d.updated_at::date) DESC, d.updated_at DESC`,
+		args...,
 	)
 	if err != nil {
 		return nil, err
@@ -281,6 +298,18 @@ func (r *Repository) ListAllDrafts() ([]Draft, error) {
 		out = append(out, *d)
 	}
 	return out, rows.Err()
+}
+
+func kindWhereClause(baseWhere string, baseArgs []any, kind string) (string, []any) {
+	switch kind {
+	case KindPost, KindDaily, KindWeekly:
+		idx := len(baseArgs) + 1
+		return baseWhere + fmt.Sprintf(" AND d.kind = $%d", idx), append(baseArgs, kind)
+	case "report":
+		return baseWhere + " AND d.kind IN ('daily', 'weekly')", baseArgs
+	default:
+		return baseWhere, baseArgs
+	}
 }
 
 func (r *Repository) GetDraft(userID, id int64) (*Draft, error) {
@@ -320,6 +349,14 @@ func (r *Repository) CreateDraft(userID int64, d Draft) (*Draft, error) {
 	if !ValidSlug(d.Slug) {
 		return nil, fmt.Errorf("invalid slug")
 	}
+	kind := d.Kind
+	if kind == "" {
+		kind = KindPost
+	}
+	reportDate, err := NormalizeReportDate(kind, d.ReportDate)
+	if err != nil {
+		return nil, err
+	}
 	tags := d.Tags
 	if tags == nil {
 		tags = []string{}
@@ -328,17 +365,28 @@ func (r *Repository) CreateDraft(userID int64, d Draft) (*Draft, error) {
 	if vis == "" {
 		vis = VisibilityPrivate
 	}
+	projectID := d.ProjectID
+	if kind != KindPost {
+		if vis == VisibilityPublic {
+			return nil, ErrReportVisibility
+		}
+		vis = VisibilityPrivate
+		projectID = nil
+	}
 	out, err := r.scanDraftRet(func(dst ...any) error {
 		return r.db.QueryRow(
-			`INSERT INTO blog_drafts (user_id, slug, title, description, tags, cover, markdown, status, visibility, project_id)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,'draft',$8,$9)
+			`INSERT INTO blog_drafts (user_id, slug, title, description, tags, cover, markdown, status, visibility, kind, report_date, project_id)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,'draft',$8,$9,$10::date,$11)
 			 RETURNING `+draftRetCols,
-			userID, d.Slug, d.Title, d.Description, pq.Array(tags), d.Cover, d.Markdown, vis, d.ProjectID,
+			userID, d.Slug, d.Title, d.Description, pq.Array(tags), d.Cover, d.Markdown, vis, kind, reportDate, projectID,
 		).Scan(dst...)
 	})
 	if err != nil {
 		var pqErr *pq.Error
 		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
+			if pqErr.Constraint == "uq_blog_drafts_user_kind_report_date" {
+				return nil, ErrReportDateConflict
+			}
 			return nil, ErrConflict // slug 唯一冲突也用 409
 		}
 		return nil, err
@@ -356,9 +404,54 @@ func (r *Repository) UpdateDraft(userID, id, baseVersion int64, req UpdateDraftR
 	args := []any{}
 	n := 1
 	add := func(col, expr string, val any) {
-		sets = append(sets, fmt.Sprintf("%s = $%d", col, n))
+		if expr == "" {
+			expr = fmt.Sprintf("$%d", n)
+		} else {
+			expr = fmt.Sprintf(expr, n)
+		}
+		sets = append(sets, fmt.Sprintf("%s = %s", col, expr))
 		args = append(args, val)
 		n++
+	}
+	// 当涉及 kind/reportDate 变更或尝试设为 public 时，需校验报告约束。
+	if req.Kind != nil || req.ReportDate != nil || (req.Visibility != nil && *req.Visibility == VisibilityPublic) {
+		var curKind string
+		var curReportDate *string
+		if err := r.db.QueryRow(
+			`SELECT kind, to_char(report_date, 'YYYY-MM-DD') FROM blog_drafts WHERE id = $1 AND user_id = $2`,
+			id, userID,
+		).Scan(&curKind, &curReportDate); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, 0, ErrDraftNotFound
+			}
+			return nil, 0, err
+		}
+		effKind := curKind
+		if req.Kind != nil && *req.Kind != "" {
+			effKind = *req.Kind
+		}
+		if effKind != KindPost && req.Visibility != nil && *req.Visibility == VisibilityPublic {
+			return nil, 0, ErrReportVisibility
+		}
+		if req.Kind != nil || req.ReportDate != nil {
+			rawDate := curReportDate
+			if req.ReportDate != nil {
+				rawDate = req.ReportDate
+			}
+			normDate, err := NormalizeReportDate(effKind, rawDate)
+			if err != nil {
+				return nil, 0, err
+			}
+			add("kind", "", effKind)
+			if normDate == nil {
+				sets = append(sets, "report_date = NULL")
+			} else {
+				add("report_date", "$%d::date", *normDate)
+			}
+			if effKind != KindPost {
+				sets = append(sets, "visibility = '"+VisibilityPrivate+"'", "project_id = NULL")
+			}
+		}
 	}
 	if req.Slug != nil {
 		if !ValidSlug(*req.Slug) {
@@ -414,6 +507,9 @@ func (r *Repository) UpdateDraft(userID, id, baseVersion int64, req UpdateDraftR
 		}
 		var pqErr *pq.Error
 		if errors.As(err, &pqErr) && pqErr.Code == "23505" {
+			if pqErr.Constraint == "uq_blog_drafts_user_kind_report_date" {
+				return nil, 0, ErrReportDateConflict
+			}
 			var serverVersion int64
 			_ = r.db.QueryRow(`SELECT version FROM blog_drafts WHERE id = $1 AND user_id = $2`, id, userID).Scan(&serverVersion)
 			return nil, serverVersion, ErrConflict
@@ -888,12 +984,12 @@ func (r *Repository) UnpublishDraft(id int64) (*Draft, error) {
 // ==================== 公开 / 私有读 ====================
 
 // summaryCols 是列表场景的精简列：不含 markdown 正文。（含 project 信息）
-const summaryCols = "d.id, d.slug, d.title, d.description, d.tags, d.cover, d.status, d.visibility, d.version, d.published_at, d.scheduled_publish_at, d.updated_at, d.project_id, p.name AS project_name"
+const summaryCols = "d.id, d.slug, d.title, d.description, d.tags, d.cover, d.status, d.visibility, d.kind, to_char(d.report_date, 'YYYY-MM-DD') AS report_date, d.version, d.published_at, d.scheduled_publish_at, d.updated_at, d.project_id, p.name AS project_name"
 
 func scanDraftSummary(sc func(...any) error) (*DraftSummary, error) {
 	s := &DraftSummary{}
 	err := sc(&s.ID, &s.Slug, &s.Title, &s.Description, pq.Array(&s.Tags),
-		&s.Cover, &s.Status, &s.Visibility, &s.Version, &s.PublishedAt, &s.ScheduledPublishAt, &s.UpdatedAt, &s.ProjectID, &s.ProjectName)
+		&s.Cover, &s.Status, &s.Visibility, &s.Kind, &s.ReportDate, &s.Version, &s.PublishedAt, &s.ScheduledPublishAt, &s.UpdatedAt, &s.ProjectID, &s.ProjectName)
 	if err != nil {
 		return nil, err
 	}
@@ -903,9 +999,9 @@ func scanDraftSummary(sc func(...any) error) (*DraftSummary, error) {
 	return s, nil
 }
 
-// ListPublishedPublic 列出所有公开已发布文档，按首次发布时间倒序。可选 projectID 过滤。
+// ListPublishedPublic 列出所有公开已发布博客文章（排除 daily/weekly），按首次发布时间倒序。可选 projectID 过滤。
 func (r *Repository) ListPublishedPublic(projectID *int64) ([]DraftSummary, error) {
-	where := `d.visibility = $1 AND d.status = $2`
+	where := `d.kind = 'post' AND d.visibility = $1 AND d.status = $2`
 	args := []any{VisibilityPublic, StatusPublished}
 	if projectID != nil {
 		where += ` AND d.project_id = $3`
@@ -931,12 +1027,12 @@ func (r *Repository) ListPublishedPublic(projectID *int64) ([]DraftSummary, erro
 	return out, rows.Err()
 }
 
-// ListAllPublished 列出所有已发布文档（公开+私有，不限 user）。
+// ListAllPublished 列出所有已发布博客文章（公开+私有，排除 daily/weekly）。
 // 供 admin 预览使用；普通用户不可访问此路径（路由层 AdminRequired 已挡）。
 func (r *Repository) ListAllPublished() ([]DraftSummary, error) {
 	rows, err := r.db.Query(
 		`SELECT `+summaryCols+` FROM blog_drafts d LEFT JOIN blog_projects p ON p.id = d.project_id
-		 WHERE d.status = $1
+		 WHERE d.kind = 'post' AND d.status = $1
 		 ORDER BY d.published_at DESC, d.id DESC`,
 		StatusPublished,
 	)
@@ -962,7 +1058,7 @@ func (r *Repository) GetPublishedPublicBySlug(slug string) (*Draft, error) {
 	d, err := scanDraft(func(dst ...any) error {
 		return r.db.QueryRow(
 			`SELECT `+draftCols+` FROM blog_drafts d LEFT JOIN blog_projects p ON p.id = d.project_id
-			 WHERE d.slug = $1 AND d.visibility = $2 AND d.status = $3`,
+			 WHERE d.kind = 'post' AND d.slug = $1 AND d.visibility = $2 AND d.status = $3`,
 			slug, VisibilityPublic, StatusPublished,
 		).Scan(dst...)
 	})
@@ -984,7 +1080,7 @@ func (r *Repository) GetPublishedBySlug(slug string) (*Draft, error) {
 	d, err := scanDraft(func(dst ...any) error {
 		return r.db.QueryRow(
 			`SELECT `+draftCols+` FROM blog_drafts d LEFT JOIN blog_projects p ON p.id = d.project_id
-			 WHERE d.slug = $1 AND d.status = $2`,
+			 WHERE d.kind = 'post' AND d.slug = $1 AND d.status = $2`,
 			slug, StatusPublished,
 		).Scan(dst...)
 	})
@@ -1000,10 +1096,10 @@ func (r *Repository) GetPublishedBySlug(slug string) (*Draft, error) {
 	return d, nil
 }
 
-// SearchPublic 全文搜索公开已发布文档（首版 ILIKE）。返回 (结果, 总数)。可选 projectID 过滤。
+// SearchPublic 全文搜索公开已发布博客文章（首版 ILIKE，排除 daily/weekly）。返回 (结果, 总数)。可选 projectID 过滤。
 func (r *Repository) SearchPublic(q string, projectID *int64, limit, offset int) ([]DraftSummary, int, error) {
 	pattern := "%" + q + "%"
-	where := `d.visibility = $1 AND d.status = $2 AND (d.title ILIKE $3 OR d.description ILIKE $3 OR d.markdown ILIKE $3)`
+	where := `d.kind = 'post' AND d.visibility = $1 AND d.status = $2 AND (d.title ILIKE $3 OR d.description ILIKE $3 OR d.markdown ILIKE $3)`
 	args := []any{VisibilityPublic, StatusPublished, pattern}
 	if projectID != nil {
 		where += fmt.Sprintf(` AND d.project_id = $%d`, len(args)+1)
@@ -1032,7 +1128,7 @@ func (r *Repository) SearchPublic(q string, projectID *int64, limit, offset int)
 		return nil, 0, err
 	}
 	var total int
-	countWhere := `d.visibility = $1 AND d.status = $2 AND (d.title ILIKE $3 OR d.description ILIKE $3 OR d.markdown ILIKE $3)`
+	countWhere := `d.kind = 'post' AND d.visibility = $1 AND d.status = $2 AND (d.title ILIKE $3 OR d.description ILIKE $3 OR d.markdown ILIKE $3)`
 	countArgs := []any{VisibilityPublic, StatusPublished, pattern}
 	if projectID != nil {
 		countWhere += fmt.Sprintf(` AND d.project_id = $%d`, len(countArgs)+1)
@@ -1047,11 +1143,11 @@ func (r *Repository) SearchPublic(q string, projectID *int64, limit, offset int)
 	return out, total, nil
 }
 
-// ListPublishedPrivate 列出本人私有已发布文档，按首次发布时间倒序。
+// ListPublishedPrivate 列出本人私有已发布博客文章（排除 daily/weekly），按首次发布时间倒序。
 func (r *Repository) ListPublishedPrivate(userID int64) ([]DraftSummary, error) {
 	rows, err := r.db.Query(
 		`SELECT `+summaryCols+` FROM blog_drafts d LEFT JOIN blog_projects p ON p.id = d.project_id
-		 WHERE d.user_id = $1 AND d.visibility = $2 AND d.status = $3
+		 WHERE d.kind = 'post' AND d.user_id = $1 AND d.visibility = $2 AND d.status = $3
 		 ORDER BY d.published_at DESC, d.id DESC`,
 		userID, VisibilityPrivate, StatusPublished,
 	)
@@ -1076,7 +1172,7 @@ func (r *Repository) GetPublishedPrivateBySlug(userID int64, slug string) (*Draf
 	d, err := scanDraft(func(dst ...any) error {
 		return r.db.QueryRow(
 			`SELECT `+draftCols+` FROM blog_drafts d LEFT JOIN blog_projects p ON p.id = d.project_id
-			 WHERE d.user_id = $1 AND d.slug = $2 AND d.visibility = $3 AND d.status = $4`,
+			 WHERE d.kind = 'post' AND d.user_id = $1 AND d.slug = $2 AND d.visibility = $3 AND d.status = $4`,
 			userID, slug, VisibilityPrivate, StatusPublished,
 		).Scan(dst...)
 	})
@@ -1096,10 +1192,134 @@ func (r *Repository) GetPublishedPrivateBySlug(userID int64, slug string) (*Draf
 func (r *Repository) DraftIsPublicPublished(draftID int64) (bool, error) {
 	var exists bool
 	err := r.db.QueryRow(
-		`SELECT EXISTS(SELECT 1 FROM blog_drafts WHERE id = $1 AND visibility = $2 AND status = $3)`,
+		`SELECT EXISTS(SELECT 1 FROM blog_drafts WHERE id = $1 AND kind = 'post' AND visibility = $2 AND status = $3)`,
 		draftID, VisibilityPublic, StatusPublished,
 	).Scan(&exists)
 	return exists, err
+}
+
+// ==================== 日报 / 周报查询（仅 admin） ====================
+
+// ListReports 返回日报/周报列表（含正文），按 report_date 倒序。
+// 已发布的条目正文取自 published_version 快照，避免未发布草稿修改泄露到阅读页。
+func (r *Repository) ListReports(kindFilter, fromDate, toDate string, includeDrafts bool) ([]Draft, error) {
+	conds := []string{}
+	args := []any{}
+	switch kindFilter {
+	case KindDaily, KindWeekly:
+		args = append(args, kindFilter)
+		conds = append(conds, fmt.Sprintf("d.kind = $%d", len(args)))
+	default:
+		conds = append(conds, "d.kind IN ('daily', 'weekly')")
+	}
+	if !includeDrafts {
+		args = append(args, StatusPublished)
+		conds = append(conds, fmt.Sprintf("d.status = $%d", len(args)))
+	}
+	if fromDate != "" {
+		args = append(args, fromDate)
+		conds = append(conds, fmt.Sprintf("d.report_date >= $%d::date", len(args)))
+	}
+	if toDate != "" {
+		args = append(args, toDate)
+		conds = append(conds, fmt.Sprintf("d.report_date <= $%d::date", len(args)))
+	}
+	rows, err := r.db.Query(
+		`SELECT `+draftCols+` FROM blog_drafts d LEFT JOIN blog_projects p ON p.id = d.project_id
+		 WHERE `+strings.Join(conds, " AND ")+`
+		 ORDER BY d.report_date DESC NULLS LAST, d.kind DESC, d.id DESC`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Draft{}
+	for rows.Next() {
+		d, err := scanDraft(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		if d.Status == StatusPublished {
+			if err := r.applyPublishedSnapshot(d); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, *d)
+	}
+	return out, rows.Err()
+}
+
+// GetReportWeek 返回指定周（weekStart ~ weekEnd）的周报与所有日报（按日期正序）。
+func (r *Repository) GetReportWeek(weekStart, weekEnd string, includeDrafts bool) (*ReportWeekResponse, error) {
+	statusCond := "d.status = 'published'"
+	if includeDrafts {
+		statusCond = "1=1"
+	}
+	rows, err := r.db.Query(
+		`SELECT `+draftCols+` FROM blog_drafts d LEFT JOIN blog_projects p ON p.id = d.project_id
+		 WHERE `+statusCond+` AND (
+		   (d.kind = 'weekly' AND d.report_date = $1::date) OR
+		   (d.kind = 'daily' AND d.report_date >= $1::date AND d.report_date <= $2::date)
+		 )
+		 ORDER BY d.kind DESC, d.report_date ASC, d.id ASC`,
+		weekStart, weekEnd,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	resp := &ReportWeekResponse{
+		WeekStart: weekStart,
+		WeekEnd:   weekEnd,
+		Dailies:   []Draft{},
+	}
+	for rows.Next() {
+		d, err := scanDraft(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		if d.Status == StatusPublished {
+			if err := r.applyPublishedSnapshot(d); err != nil {
+				return nil, err
+			}
+		}
+		if d.Kind == KindWeekly && resp.Weekly == nil {
+			copyD := *d
+			resp.Weekly = &copyD
+		} else if d.Kind == KindDaily {
+			resp.Dailies = append(resp.Dailies, *d)
+		}
+	}
+	return resp, rows.Err()
+}
+
+// GetReportBySlug 按 slug 取单篇日报/周报（含正文）。
+func (r *Repository) GetReportBySlug(slug string, includeDraft bool) (*Draft, error) {
+	where := `d.slug = $1 AND d.kind IN ('daily', 'weekly')`
+	args := []any{slug}
+	if !includeDraft {
+		where += ` AND d.status = $2`
+		args = append(args, StatusPublished)
+	}
+	d, err := scanDraft(func(dst ...any) error {
+		return r.db.QueryRow(
+			`SELECT `+draftCols+` FROM blog_drafts d LEFT JOIN blog_projects p ON p.id = d.project_id WHERE `+where,
+			args...,
+		).Scan(dst...)
+	})
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrDraftNotFound
+		}
+		return nil, err
+	}
+	if d.Status == StatusPublished {
+		if err := r.applyPublishedSnapshot(d); err != nil {
+			return nil, err
+		}
+	}
+	return d, nil
 }
 
 // ImportDraft 幂等导入：ON CONFLICT (slug) DO UPDATE。visibility 固定 public。
@@ -1488,7 +1708,7 @@ func (r *Repository) ListPublicProjectsWithCount() ([]ProjectPublic, error) {
 	rows, err := r.db.Query(
 		`SELECT p.id, p.name, p.intro, COUNT(d.id)
 		 FROM blog_projects p
-		 LEFT JOIN blog_drafts d ON d.project_id = p.id AND d.visibility = 'public' AND d.status = 'published'
+		 LEFT JOIN blog_drafts d ON d.project_id = p.id AND d.kind = 'post' AND d.visibility = 'public' AND d.status = 'published'
 		 GROUP BY p.id, p.name, p.intro, p.sort_order
 		 HAVING COUNT(d.id) > 0
 		 ORDER BY p.sort_order ASC, p.id ASC`,
@@ -1514,7 +1734,7 @@ func (r *Repository) ListAllProjectsWithCount() ([]ProjectPublic, error) {
 	rows, err := r.db.Query(
 		`SELECT p.id, p.name, p.intro, COUNT(d.id)
 		 FROM blog_projects p
-		 LEFT JOIN blog_drafts d ON d.project_id = p.id AND d.status = 'published'
+		 LEFT JOIN blog_drafts d ON d.project_id = p.id AND d.kind = 'post' AND d.status = 'published'
 		 GROUP BY p.id, p.name, p.intro, p.sort_order
 		 ORDER BY p.sort_order ASC, p.id ASC`,
 	)

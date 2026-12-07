@@ -217,7 +217,8 @@ func (s *fluxblogSummarySource) Query(ctx context.Context, _ map[string]any) ([]
 			COUNT(DISTINCT user_id),
 			COALESCE(COUNT(*) FILTER (WHERE published_at >= date_trunc('month', NOW())), 0),
 			COALESCE(COUNT(*) FILTER (WHERE visibility = 'public'), 0)
-		FROM blog_drafts`
+		FROM blog_drafts
+		WHERE kind = 'post'`
 	var total, authors, monthPublished, publicPosts int64
 	if err := s.db.QueryRowContext(ctx, q).Scan(&total, &authors, &monthPublished, &publicPosts); err != nil {
 		return nil, err
@@ -245,7 +246,8 @@ func (s *fluxblogPostTrendSource) Query(ctx context.Context, _ map[string]any) (
 	const q = `
 		SELECT to_char(published_at, 'YYYY-MM') AS ym, COUNT(*) AS cnt
 		FROM blog_drafts
-		WHERE status = 'published'
+		WHERE kind = 'post'
+		  AND status = 'published'
 		  AND published_at >= date_trunc('month', NOW()) - INTERVAL '11 months'
 		GROUP BY ym
 		ORDER BY ym`
@@ -282,7 +284,7 @@ func (s *fluxblogAuthorActivitySource) Query(ctx context.Context, _ map[string]a
 		SELECT bu.username, COUNT(*) AS cnt
 		FROM blog_drafts d
 		JOIN blog_users bu ON bu.id = d.user_id
-		WHERE d.status = 'published'
+		WHERE d.kind = 'post' AND d.status = 'published'
 		GROUP BY bu.username
 		ORDER BY cnt DESC
 		LIMIT 10`

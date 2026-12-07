@@ -23,6 +23,14 @@ const (
 	VisibilityPrivate = "private"
 )
 
+// 文档类型：post 普通博客文章，daily 日报，weekly 周报。
+// daily/weekly 强制 private，仅管理员可见，不进公开博客列表/RSS/搜索。
+const (
+	KindPost   = "post"
+	KindDaily  = "daily"
+	KindWeekly = "weekly"
+)
+
 // BlogUser 是 FluxBlog 独立账号，与 finflow/admin 的 users 表隔离。
 // 软删除用 deleted_at；停用/删除时递增 token_version 使现有令牌立即失效。
 type BlogUser struct {
@@ -47,6 +55,8 @@ type Draft struct {
 	Markdown              string     `json:"markdown"`
 	Status                string     `json:"status"`
 	Visibility            string     `json:"visibility"`
+	Kind                  string     `json:"kind"`
+	ReportDate            *string    `json:"reportDate,omitempty"`
 	Version               int64      `json:"version"`
 	PublishedCommitSha    *string    `json:"publishedCommitSha,omitempty"`
 	PublishedVersion      *int64     `json:"publishedVersion,omitempty"`
@@ -142,6 +152,8 @@ type CreateDraftRequest struct {
 	Cover       *string  `json:"cover"`
 	Markdown    string   `json:"markdown"`
 	Visibility  *string  `json:"visibility"`
+	Kind        *string  `json:"kind"`
+	ReportDate  *string  `json:"reportDate"`
 	ProjectID   *int64   `json:"projectId"`
 }
 
@@ -154,6 +166,8 @@ type UpdateDraftRequest struct {
 	Cover       *string  `json:"cover"`
 	Markdown    *string  `json:"markdown"`
 	Visibility  *string  `json:"visibility"`
+	Kind        *string  `json:"kind"`
+	ReportDate  *string  `json:"reportDate"`
 	ProjectID   *int64   `json:"projectId"`
 	BaseVersion int64    `json:"baseVersion" binding:"required"`
 }
@@ -219,6 +233,8 @@ type DraftSummary struct {
 	Cover              *string    `json:"cover,omitempty"`
 	Status             string     `json:"status"`
 	Visibility         string     `json:"visibility"`
+	Kind               string     `json:"kind"`
+	ReportDate         *string    `json:"reportDate,omitempty"`
 	Version            int64      `json:"version"`
 	ProjectID          *int64     `json:"projectId,omitempty"`
 	ProjectName        *string    `json:"projectName,omitempty"`
@@ -241,4 +257,12 @@ type UpdateBlogUserRequest struct {
 
 type ResetPasswordRequest struct {
 	Password string `json:"password" binding:"required,min=6"`
+}
+
+// ReportWeekResponse 周视图聚合响应：含该周（周一~周日）的周报与所有日报。
+type ReportWeekResponse struct {
+	WeekStart string  `json:"weekStart"`
+	WeekEnd   string  `json:"weekEnd"`
+	Weekly    *Draft  `json:"weekly"`
+	Dailies   []Draft `json:"dailies"`
 }
