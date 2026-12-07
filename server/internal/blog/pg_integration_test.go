@@ -964,6 +964,21 @@ func TestReportsIsolationAndWeekAggregation(t *testing.T) {
 		t.Fatalf("dup date err = %v, want ErrReportDateConflict", err)
 	}
 
+	// 2b. 更新已有日报时同时传 kind + reportDate + visibility=private 不能触发 42601 多重赋值错误
+	updatedD1, newVer, err := repo.UpdateDraft(uid, d1.ID, d1.Version, UpdateDraftRequest{
+		Kind:        strPtr(KindDaily),
+		ReportDate:  strPtr("2026-12-07"),
+		Visibility:  strPtr(VisibilityPrivate),
+		Markdown:    strPtr("searchable daily 1 updated"),
+		BaseVersion: d1.Version,
+	})
+	if err != nil {
+		t.Fatalf("update existing daily report: %v", err)
+	}
+	if newVer != d1.Version+1 || updatedD1.Visibility != VisibilityPrivate {
+		t.Fatalf("unexpected updated daily: ver=%d vis=%s", newVer, updatedD1.Visibility)
+	}
+
 	// 发布全部文档
 	for _, id := range []int64{post.ID, d1.ID, d2.ID, w1.ID} {
 		if _, err := repo.PublishDraft(id, PublishRequest{}); err != nil {

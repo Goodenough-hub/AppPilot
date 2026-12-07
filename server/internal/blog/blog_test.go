@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -256,5 +257,41 @@ func TestAdminOnlyGuardBlocksNormalBlogUsers(t *testing.T) {
 	}
 	if code := run("boss"); code != http.StatusOK {
 		t.Fatalf("admin user status = %d, want 200", code)
+	}
+}
+
+func TestBuildUpdateDraftSetsNoDuplicateColumns(t *testing.T) {
+	projID := int64(42)
+	sets, args, err := buildUpdateDraftSets(KindDaily, strPtr("2026-12-07"), UpdateDraftRequest{
+		Kind:        strPtr(KindDaily),
+		ReportDate:  strPtr("2026-12-07"),
+		Visibility:  strPtr(VisibilityPrivate),
+		ProjectID:   &projID,
+		Markdown:    strPtr("updated"),
+		BaseVersion: 1,
+	})
+	if err != nil {
+		t.Fatalf("buildUpdateDraftSets: %v", err)
+	}
+	seen := map[string]int{}
+	for _, s := range sets {
+		col := strings.TrimSpace(strings.SplitN(s, "=", 2)[0])
+		seen[col]++
+		if seen[col] > 1 {
+			t.Fatalf("duplicate column assignment for %q in %v", col, sets)
+		}
+	}
+	if seen["visibility"] != 1 || seen["project_id"] != 1 {
+		t.Fatalf("expected visibility and project_id set once, got %v", seen)
+	}
+	if len(args) != 3 { // kind, report_date, markdown
+		t.Fatalf("unexpected args count = %d (%v)", len(args), args)
+	}
+
+	if _, _, err := buildUpdateDraftSets(KindDaily, strPtr("2026-12-07"), UpdateDraftRequest{
+		Visibility:  strPtr(VisibilityPublic),
+		BaseVersion: 1,
+	}); err != ErrReportVisibility {
+		t.Fatalf("report public visibility err = %v, want ErrReportVisibility", err)
 	}
 }

@@ -397,9 +397,9 @@ func (r *Repository) CreateDraft(userID int64, d Draft) (*Draft, error) {
 	return out, nil
 }
 
-// UpdateDraft 乐观锁：必须提交 baseVersion；WHERE version = baseVersion。
-// 成功后 version+1。版本快照按检查点策略（≥5min）异步创建，不再每次保存都写。
-func (r *Repository) UpdateDraft(userID, id, baseVersion int64, req UpdateDraftRequest) (*Draft, int64, error) {
+// buildUpdateDraftSets 构造 UpdateDraft 的 SET 子句与参数，保证每个列名最多出现一次，
+// 并强制日报/周报为 private 且 project_id=NULL。
+func buildUpdateDraftSets(curKind string, curReportDate *string, req UpdateDraftRequest) ([]string, []any, error) {
 	sets := []string{"version = version + 1", "updated_at = NOW()"}
 	args := []any{}
 	n := 1
@@ -413,49 +413,33 @@ func (r *Repository) UpdateDraft(userID, id, baseVersion int64, req UpdateDraftR
 		args = append(args, val)
 		n++
 	}
-	// 当涉及 kind/reportDate 变更或尝试设为 public 时，需校验报告约束。
-	if req.Kind != nil || req.ReportDate != nil || (req.Visibility != nil && *req.Visibility == VisibilityPublic) {
-		var curKind string
-		var curReportDate *string
-		if err := r.db.QueryRow(
-			`SELECT kind, to_char(report_date, 'YYYY-MM-DD') FROM blog_drafts WHERE id = $1 AND user_id = $2`,
-			id, userID,
-		).Scan(&curKind, &curReportDate); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil, 0, ErrDraftNotFound
-			}
-			return nil, 0, err
+
+	effKind := curKind
+	if req.Kind != nil && *req.Kind != "" {
+		effKind = *req.Kind
+	}
+	if effKind != KindPost && req.Visibility != nil && *req.Visibility == VisibilityPublic {
+		return nil, nil, ErrReportVisibility
+	}
+	if req.Kind != nil || req.ReportDate != nil {
+		rawDate := curReportDate
+		if req.ReportDate != nil {
+			rawDate = req.ReportDate
 		}
-		effKind := curKind
-		if req.Kind != nil && *req.Kind != "" {
-			effKind = *req.Kind
+		normDate, err := NormalizeReportDate(effKind, rawDate)
+		if err != nil {
+			return nil, nil, err
 		}
-		if effKind != KindPost && req.Visibility != nil && *req.Visibility == VisibilityPublic {
-			return nil, 0, ErrReportVisibility
-		}
-		if req.Kind != nil || req.ReportDate != nil {
-			rawDate := curReportDate
-			if req.ReportDate != nil {
-				rawDate = req.ReportDate
-			}
-			normDate, err := NormalizeReportDate(effKind, rawDate)
-			if err != nil {
-				return nil, 0, err
-			}
-			add("kind", "", effKind)
-			if normDate == nil {
-				sets = append(sets, "report_date = NULL")
-			} else {
-				add("report_date", "$%d::date", *normDate)
-			}
-			if effKind != KindPost {
-				sets = append(sets, "visibility = '"+VisibilityPrivate+"'", "project_id = NULL")
-			}
+		add("kind", "", effKind)
+		if normDate == nil {
+			sets = append(sets, "report_date = NULL")
+		} else {
+			add("report_date", "$%d::date", *normDate)
 		}
 	}
 	if req.Slug != nil {
 		if !ValidSlug(*req.Slug) {
-			return nil, 0, fmt.Errorf("invalid slug")
+			return nil, nil, fmt.Errorf("invalid slug")
 		}
 		add("slug", "", *req.Slug)
 	}
@@ -478,12 +462,41 @@ func (r *Repository) UpdateDraft(userID, id, baseVersion int64, req UpdateDraftR
 	if req.Markdown != nil {
 		add("markdown", "", *req.Markdown)
 	}
-	if req.Visibility != nil && (*req.Visibility == VisibilityPublic || *req.Visibility == VisibilityPrivate) {
-		add("visibility", "", *req.Visibility)
+	if effKind != KindPost && (req.Kind != nil || req.ReportDate != nil || req.Visibility != nil || req.ProjectID != nil) {
+		sets = append(sets, "visibility = '"+VisibilityPrivate+"'", "project_id = NULL")
+	} else {
+		if req.Visibility != nil && (*req.Visibility == VisibilityPublic || *req.Visibility == VisibilityPrivate) {
+			add("visibility", "", *req.Visibility)
+		}
+		if req.ProjectID != nil {
+			add("project_id", "", *req.ProjectID)
+		}
 	}
-	if req.ProjectID != nil {
-		add("project_id", "", *req.ProjectID)
+	return sets, args, nil
+}
+
+// UpdateDraft 乐观锁：必须提交 baseVersion；WHERE version = baseVersion。
+// 成功后 version+1。版本快照按检查点策略（≥5min）异步创建，不再每次保存都写。
+func (r *Repository) UpdateDraft(userID, id, baseVersion int64, req UpdateDraftRequest) (*Draft, int64, error) {
+	curKind := KindPost
+	var curReportDate *string
+	// 当涉及 kind/reportDate/projectId 变更或尝试设 visibility 时，读取当前 kind/report_date 做约束校验。
+	if req.Kind != nil || req.ReportDate != nil || req.ProjectID != nil || req.Visibility != nil {
+		if err := r.db.QueryRow(
+			`SELECT kind, to_char(report_date, 'YYYY-MM-DD') FROM blog_drafts WHERE id = $1 AND user_id = $2`,
+			id, userID,
+		).Scan(&curKind, &curReportDate); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, 0, ErrDraftNotFound
+			}
+			return nil, 0, err
+		}
 	}
+	sets, args, err := buildUpdateDraftSets(curKind, curReportDate, req)
+	if err != nil {
+		return nil, 0, err
+	}
+	n := len(args) + 1
 	args = append(args, id, userID, baseVersion) // $n, $n+1, $n+2
 
 	d, err := r.scanDraftRet(func(dst ...any) error {
