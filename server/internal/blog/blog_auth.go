@@ -3,6 +3,7 @@ package blog
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -13,7 +14,7 @@ import (
 const (
 	blogTokenCookie   = "fluxblog_token"
 	blogSessionCookie = "fluxblog_session"
-	blogCookieMaxAge  = 7 * 24 * 60 * 60 // 7 天，与 refresh 宽限窗口一致
+	blogCookieMaxAge  = int(RefreshGraceTTL / time.Second)
 )
 
 // requestToken 取请求中的 blog 凭据（JWT 或 fbt_ 开头的 CLI 个人令牌）：

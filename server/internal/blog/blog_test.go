@@ -159,15 +159,16 @@ func TestJWTIssuerAudienceEnforced(t *testing.T) {
 	}
 }
 
-// 刷新：过期但签发在 7 天内的 token 仍可解析。
+// 刷新：签发于 29 天前的过期 token 仍可续期。
 func TestParseTokenForRefreshAllowsExpired(t *testing.T) {
+	issuedAt := time.Now().Add(-29 * 24 * time.Hour)
 	claims := Claims{
 		UserID: 5, Username: "bob", TokenVersion: 1,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    blogIssuer,
 			Audience:  jwt.ClaimStrings{blogAudience},
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(-time.Hour)), // 已过期
-			IssuedAt:  jwt.NewNumericDate(time.Now().Add(-time.Hour)), // 1h 前签发
+			ExpiresAt: jwt.NewNumericDate(issuedAt.Add(AccessTokenTTL)),
+			IssuedAt:  jwt.NewNumericDate(issuedAt),
 		},
 	}
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
@@ -183,13 +184,14 @@ func TestParseTokenForRefreshAllowsExpired(t *testing.T) {
 
 // 超过刷新宽限窗口的 token 应被拒绝。
 func TestParseTokenForRefreshWindowExpired(t *testing.T) {
+	issuedAt := time.Now().Add(-31 * 24 * time.Hour)
 	claims := Claims{
 		UserID: 5, Username: "bob", TokenVersion: 1,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    blogIssuer,
 			Audience:  jwt.ClaimStrings{blogAudience},
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(-30 * 24 * time.Hour)),
-			IssuedAt:  jwt.NewNumericDate(time.Now().Add(-30 * 24 * time.Hour)), // 30 天前
+			ExpiresAt: jwt.NewNumericDate(issuedAt.Add(AccessTokenTTL)),
+			IssuedAt:  jwt.NewNumericDate(issuedAt),
 		},
 	}
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)

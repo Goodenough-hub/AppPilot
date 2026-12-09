@@ -21,6 +21,9 @@ func TestSetSessionCookies_WritesBothCookies(t *testing.T) {
 	var tokenFound, sessionFound bool
 	var tokenSecure, sessionSecure bool
 	for _, ck := range w.Result().Cookies() {
+		if ck.MaxAge != 30*24*60*60 {
+			t.Errorf("cookie %q MaxAge = %d, want 30 days", ck.Name, ck.MaxAge)
+		}
 		switch ck.Name {
 		case blogTokenCookie:
 			tokenFound = true

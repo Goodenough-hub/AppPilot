@@ -11,12 +11,12 @@ import (
 // - 独立 secret（cfg.BlogJWTSecret）
 // - 固定 iss=apppilot、aud=fluxblog
 // - 携带 token_version，停用/删除账号时递增使旧令牌失效
-// - access 2h；可在签发后 7 天内 refresh
+// - access 2h；可在签发后 30 天内 refresh
 const (
 	blogIssuer      = "apppilot"
 	blogAudience    = "fluxblog"
 	AccessTokenTTL  = 2 * time.Hour
-	RefreshGraceTTL = 7 * 24 * time.Hour
+	RefreshGraceTTL = 30 * 24 * time.Hour
 )
 
 type Claims struct {
