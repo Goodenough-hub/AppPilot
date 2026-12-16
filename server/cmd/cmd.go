@@ -14,6 +14,7 @@ import (
 	"apppilot-server/internal/dashboard"
 	"apppilot-server/internal/db"
 	"apppilot-server/internal/finflow"
+	"apppilot-server/internal/fluxnote"
 	"apppilot-server/internal/hub"
 	"apppilot-server/internal/middleware"
 	"apppilot-server/internal/oj"
@@ -103,6 +104,7 @@ func serve(cfg *config.Config) error {
 	blogRepo := blog.NewRepository(pg)
 	blogHandler := blog.NewHandler(blogRepo, cfg.BlogJWTSecret, cfg.BlogAssetDir, authRepo)
 	blogHandler.Register(v1.Group("/blog"))
+	fluxnote.Register(v1.Group("/fluxnote"), pg, cfg.BlogJWTSecret, authRepo)
 
 	// 定时发布后台 worker：每 60s 扫描到点的 scheduled_publish_at 草稿并提升为 published。
 	blogSched := blog.NewScheduler(blogRepo)

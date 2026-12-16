@@ -308,6 +308,9 @@ CREATE INDEX IF NOT EXISTS idx_dw_dashboard ON dashboard_widgets(dashboard_id, s
 	if err := MigrateBlog(db); err != nil {
 		return err
 	}
+	if err := MigrateFluxNote(db); err != nil {
+		return err
+	}
 	// TypResume：用户简历云端同步（受 typresume scope 保护）。
 	if err := MigrateTypResume(db); err != nil {
 		return err
