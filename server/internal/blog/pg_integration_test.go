@@ -487,6 +487,12 @@ func TestImportDraftIdempotent(t *testing.T) {
 	if got.PublishedAt == nil || !got.PublishedAt.UTC().Equal(firstAt) {
 		t.Fatalf("published_at = %v, want %v (preserved)", got.PublishedAt, firstAt)
 	}
+	if got.Version != 2 {
+		t.Fatalf("version = %d, want 2 (re-import bumps version)", got.Version)
+	}
+	if got.PublishedVersion == nil || *got.PublishedVersion != 2 {
+		t.Fatalf("published_version = %v, want 2", got.PublishedVersion)
+	}
 }
 
 // TestSearchPublic ILIKE 命中公开已发布，私有不命中。
@@ -507,6 +513,112 @@ func TestSearchPublic(t *testing.T) {
 	}
 	if total != 1 || len(items) != 1 || items[0].Slug != "s-pub" {
 		t.Fatalf("search = total=%d items=%+v, want only s-pub", total, items)
+	}
+}
+
+// TestSearchPublicUsesPublishedSnapshot 发布后编辑草稿，搜索只匹配已发布快照正文。
+func TestSearchPublicUsesPublishedSnapshot(t *testing.T) {
+	pg := testDSN(t)
+	defer pg.Close()
+	truncateBlog(t, pg)
+	uid, repo := newBlogUser(t, pg)
+
+	d, err := repo.CreateDraft(uid, Draft{
+		Slug: "search-snapshot", Title: "Snapshot Search", Description: "desc",
+		Markdown: "published-term", Visibility: VisibilityPublic,
+	})
+	if err != nil {
+		t.Fatalf("create draft: %v", err)
+	}
+	publishForTest(t, repo, d.ID)
+	if _, _, err := repo.UpdateDraft(uid, d.ID, d.Version, UpdateDraftRequest{Markdown: strPtr("draft-only-term")}); err != nil {
+		t.Fatalf("update draft: %v", err)
+	}
+
+	items, total, err := repo.SearchPublic("draft-only-term", nil, 10, 0)
+	if err != nil {
+		t.Fatalf("search draft term: %v", err)
+	}
+	if total != 0 || len(items) != 0 {
+		t.Fatalf("search draft-only term = total=%d items=%+v, want no hits", total, items)
+	}
+
+	items, total, err = repo.SearchPublic("published-term", nil, 10, 0)
+	if err != nil {
+		t.Fatalf("search published term: %v", err)
+	}
+	if total != 1 || len(items) != 1 || items[0].Slug != "search-snapshot" {
+		t.Fatalf("search published term = total=%d items=%+v, want search-snapshot", total, items)
+	}
+}
+
+// TestTrimVersionsKeepsPublishedSnapshot 快照裁剪保留最新 10 条及当前发布版本。
+func TestTrimVersionsKeepsPublishedSnapshot(t *testing.T) {
+	pg := testDSN(t)
+	defer pg.Close()
+	truncateBlog(t, pg)
+	uid, repo := newBlogUser(t, pg)
+
+	d, err := repo.CreateDraft(uid, Draft{
+		Slug: "trim-snapshot", Title: "Trim Snapshot", Markdown: "published v1",
+		Visibility: VisibilityPublic,
+	})
+	if err != nil {
+		t.Fatalf("create draft: %v", err)
+	}
+	publishForTest(t, repo, d.ID)
+
+	for i := range 11 {
+		d, _, err = repo.UpdateDraft(uid, d.ID, d.Version, UpdateDraftRequest{Markdown: strPtr("draft edit")})
+		if err != nil {
+			t.Fatalf("update %d: %v", i, err)
+		}
+		if err := repo.CreateCheckpoint(d); err != nil {
+			t.Fatalf("checkpoint %d: %v", i, err)
+		}
+	}
+
+	if _, err := repo.GetVersion(d.ID, 1); err != nil {
+		t.Fatalf("published snapshot v1 was trimmed: %v", err)
+	}
+	if _, err := repo.GetVersion(d.ID, 2); !errors.Is(err, ErrDraftNotFound) {
+		t.Fatalf("old snapshot v2 should be trimmed, got err=%v", err)
+	}
+	got, err := repo.GetPublishedPublicBySlug("trim-snapshot")
+	if err != nil {
+		t.Fatalf("read published: %v", err)
+	}
+	if got.Markdown != "published v1" {
+		t.Fatalf("published markdown = %q, want %q", got.Markdown, "published v1")
+	}
+}
+
+// TestCreateCheckpointNilTags nil tags 也应以空数组写入快照，而不是 SQL NULL。
+func TestCreateCheckpointNilTags(t *testing.T) {
+	pg := testDSN(t)
+	defer pg.Close()
+	truncateBlog(t, pg)
+	uid, repo := newBlogUser(t, pg)
+
+	d, err := repo.CreateDraft(uid, Draft{Slug: "nil-tags", Title: "Nil Tags", Markdown: "a"})
+	if err != nil {
+		t.Fatalf("create draft: %v", err)
+	}
+	d2, _, err := repo.UpdateDraft(uid, d.ID, d.Version, UpdateDraftRequest{Markdown: strPtr("b")})
+	if err != nil {
+		t.Fatalf("update draft: %v", err)
+	}
+	if err := repo.CreateCheckpoint(&Draft{
+		ID: d2.ID, UserID: uid, Version: d2.Version, Title: "Nil Tags", Markdown: "b", Tags: nil,
+	}); err != nil {
+		t.Fatalf("checkpoint with nil tags: %v", err)
+	}
+	v, err := repo.GetVersion(d.ID, d2.Version)
+	if err != nil {
+		t.Fatalf("get checkpoint: %v", err)
+	}
+	if len(v.Tags) != 0 || v.Markdown != "b" {
+		t.Fatalf("checkpoint = tags=%v markdown=%q, want empty tags and markdown b", v.Tags, v.Markdown)
 	}
 }
 

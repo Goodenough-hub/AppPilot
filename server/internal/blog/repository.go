@@ -559,23 +559,27 @@ func (r *Repository) CreateCheckpoint(d *Draft) error {
 	return r.insertCheckpoint(d)
 }
 
-// insertCheckpoint 插入当前草稿状态的快照，(draft_id,version) 冲突则跳过，并裁剪到 10 条。
+// insertCheckpoint 插入当前草稿状态的快照，(draft_id,version) 冲突则跳过，保留最新 10 条及发布快照。
 func (r *Repository) insertCheckpoint(d *Draft) error {
+	tags := d.Tags
+	if tags == nil {
+		tags = []string{}
+	}
 	if _, err := r.db.Exec(
 		`INSERT INTO blog_draft_versions (draft_id, version, title, description, tags, cover, markdown)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7)
 		 ON CONFLICT (draft_id, version) DO NOTHING`,
-		d.ID, d.Version, d.Title, d.Description, pq.Array(d.Tags), d.Cover, d.Markdown,
+		d.ID, d.Version, d.Title, d.Description, pq.Array(tags), d.Cover, d.Markdown,
 	); err != nil {
 		return err
 	}
 	return trimVersionsTx(r.db, d.ID)
 }
 
-// trimVersions 仅保留单篇最近 10 个版本快照。
+// trimVersions 保留单篇最近 10 个版本快照和当前发布版本。
 func trimVersions(tx *sql.Tx, draftID int64) error {
 	_, err := tx.Exec(
-		`DELETE FROM blog_draft_versions WHERE draft_id = $1 AND id NOT IN (
+		`DELETE FROM blog_draft_versions WHERE draft_id = $1 AND version IS DISTINCT FROM (SELECT published_version FROM blog_drafts WHERE id=$1) AND id NOT IN (
 			SELECT id FROM blog_draft_versions WHERE draft_id = $1 ORDER BY version DESC LIMIT 10)`,
 		draftID,
 	)
@@ -1112,7 +1116,7 @@ func (r *Repository) GetPublishedBySlug(slug string) (*Draft, error) {
 // SearchPublic 全文搜索公开已发布博客文章（首版 ILIKE，排除 daily/weekly）。返回 (结果, 总数)。可选 projectID 过滤。
 func (r *Repository) SearchPublic(q string, projectID *int64, limit, offset int) ([]DraftSummary, int, error) {
 	pattern := "%" + q + "%"
-	where := `d.kind = 'post' AND d.visibility = $1 AND d.status = $2 AND (d.title ILIKE $3 OR d.description ILIKE $3 OR d.markdown ILIKE $3)`
+	where := `d.kind = 'post' AND d.visibility = $1 AND d.status = $2 AND (d.title ILIKE $3 OR d.description ILIKE $3 OR COALESCE(pub.markdown,d.markdown) ILIKE $3)`
 	args := []any{VisibilityPublic, StatusPublished, pattern}
 	if projectID != nil {
 		where += fmt.Sprintf(` AND d.project_id = $%d`, len(args)+1)
@@ -1120,7 +1124,7 @@ func (r *Repository) SearchPublic(q string, projectID *int64, limit, offset int)
 	}
 	args = append(args, limit, offset)
 	rows, err := r.db.Query(
-		`SELECT `+summaryCols+` FROM blog_drafts d LEFT JOIN blog_projects p ON p.id = d.project_id
+		`SELECT `+summaryCols+` FROM blog_drafts d LEFT JOIN blog_draft_versions pub ON pub.draft_id=d.id AND pub.version=d.published_version LEFT JOIN blog_projects p ON p.id = d.project_id
 		 WHERE `+where+` ORDER BY d.published_at DESC, d.id DESC
 		 LIMIT $`+fmt.Sprintf("%d", len(args)-1)+` OFFSET $`+fmt.Sprintf("%d", len(args)),
 		args...,
@@ -1141,14 +1145,14 @@ func (r *Repository) SearchPublic(q string, projectID *int64, limit, offset int)
 		return nil, 0, err
 	}
 	var total int
-	countWhere := `d.kind = 'post' AND d.visibility = $1 AND d.status = $2 AND (d.title ILIKE $3 OR d.description ILIKE $3 OR d.markdown ILIKE $3)`
+	countWhere := `d.kind = 'post' AND d.visibility = $1 AND d.status = $2 AND (d.title ILIKE $3 OR d.description ILIKE $3 OR COALESCE(pub.markdown,d.markdown) ILIKE $3)`
 	countArgs := []any{VisibilityPublic, StatusPublished, pattern}
 	if projectID != nil {
 		countWhere += fmt.Sprintf(` AND d.project_id = $%d`, len(countArgs)+1)
 		countArgs = append(countArgs, *projectID)
 	}
 	if err := r.db.QueryRow(
-		`SELECT COUNT(*) FROM blog_drafts d WHERE `+countWhere,
+		`SELECT COUNT(*) FROM blog_drafts d LEFT JOIN blog_draft_versions pub ON pub.draft_id=d.id AND pub.version=d.published_version WHERE `+countWhere,
 		countArgs...,
 	).Scan(&total); err != nil {
 		return nil, 0, err
@@ -1368,13 +1372,14 @@ func (r *Repository) ImportDraft(userID int64, d Draft, publishedAt *time.Time, 
 			   markdown = EXCLUDED.markdown,
 			   status = EXCLUDED.status,
 			   visibility = EXCLUDED.visibility,
-			   version = EXCLUDED.version,
-			   published_version = EXCLUDED.published_version,
+			   version = GREATEST(blog_drafts.version+1, EXCLUDED.version),
+               published_version = CASE WHEN EXCLUDED.published_version IS NOT NULL
+                 THEN GREATEST(blog_drafts.version+1, EXCLUDED.version) END,
 			   published_at = COALESCE(blog_drafts.published_at, EXCLUDED.published_at),
 			   updated_at = NOW()
 			 RETURNING `+draftRetCols,
 			userID, d.Slug, d.Title, d.Description, pq.Array(tags), d.Cover, d.Markdown,
-			status, VisibilityPublic, d.Version, pubVersion, publishedAt,
+			status, VisibilityPublic, max(d.Version, 1), pubVersion, publishedAt,
 		).Scan(dst...)
 	})
 	if err != nil {
@@ -1500,7 +1505,7 @@ func (r *Repository) RestoreVersion(userID, draftID, version int64) (*Draft, err
 // trimVersionsTx 与 trimVersions 同语义，但用 *sql.DB（供非事务场景备用）。
 func trimVersionsTx(db *sql.DB, draftID int64) error {
 	_, err := db.Exec(
-		`DELETE FROM blog_draft_versions WHERE draft_id = $1 AND id NOT IN (
+		`DELETE FROM blog_draft_versions WHERE draft_id = $1 AND version IS DISTINCT FROM (SELECT published_version FROM blog_drafts WHERE id=$1) AND id NOT IN (
 			SELECT id FROM blog_draft_versions WHERE draft_id = $1 ORDER BY version DESC LIMIT 10)`,
 		draftID,
 	)
